@@ -558,11 +558,7 @@
       const t = TOOLS[cur], b = $("#go"), o = $("#out"); b.disabled = true; b.textContent = "Working…"; o.innerHTML = "";
       try {
         const [name, data] = await t.run(files), before = files.reduce((a, f) => a + f.size, 0);
-        o.innerHTML = `<div class="msg ok">✅ Done! ${name} · ${kb(data.length)} <span style="color:var(--mut)">(input ${kb(before)})</span><br><br><button class="btn" id="dl">⬇ Download ${name}</button></div>`;
-        $("#dl").onclick = async () => {
-          const d = await claude.use("downloads"); if (!d) { o.insertAdjacentHTML("beforeend", `<div class="msg">Downloads aren't available in this view.</div>`); return }
-          try { await d.save({ filename: name, data }) } catch (e) { if (e.code != "declined") o.insertAdjacentHTML("beforeend", `<div class="msg">Could not save: ${e.message}</div>`) }
-        }
+        showDone(o, name, data, `input ${kb(before)}`)
       }
       catch (e) { o.innerHTML = `<div class="msg">⚠️ ${e.message || e}</div>` }
       b.disabled = false; b.textContent = t.n
@@ -576,19 +572,60 @@
     function matchFont(n) { const sans = /sans/.test(n); return { fam: /courier|mono|consolas|menlo/.test(n) ? 2 : (!sans && /times|serif|georgia|garamond|minion|palatino|cambria|book/.test(n)) ? 1 : 0, b: /bold|black|heavy|semibold|demi/.test(n), i: /italic|oblique/.test(n) } }
     const flushBox = () => document.querySelectorAll(".bx").forEach(b => b.flush && b.flush());
     function wrap(str, maxW, m) { const out = []; str.split("\n").forEach(p => { let l = ""; p.split(" ").forEach(w => { const t = l ? l + " " + w : w; if (l && m(t) > maxW) { out.push(l); l = w } else l = t }); out.push(l) }); return out }
-    // Text box. Normal: movable + resizable (Add text). o.plain: fixed inline editor (Edit text), Enter applies, Esc cancels.
+    // ---- downloads: Claude runtime if present, otherwise a normal browser download (+ visible fallback links)
+    const MIME = { pdf: "application/pdf", zip: "application/zip", png: "image/png", jpg: "image/jpeg", webp: "image/webp", ico: "image/x-icon" };
+    async function saveFile(name, data) {
+      try { if (typeof claude != "undefined" && claude && claude.use) { const d = await claude.use("downloads"); if (d) { await d.save({ filename: name, data }); return { ok: 1 } } } } catch (e) { if (e && e.code == "declined") return { declined: 1 } }
+      const type = MIME[name.split(".").pop()] || "application/octet-stream", blob = new Blob([data], { type }), url = URL.createObjectURL(blob);
+      try { const a = document.createElement("a"); a.href = url; a.download = name; a.style.display = "none"; document.body.append(a); a.click(); setTimeout(() => a.remove(), 500) } catch (e) { }
+      return { url, blob, type }
+    }
+    function showDone(o, name, data, info) {
+      o.innerHTML = `<div class="msg ok">✅ Done! ${name} · ${kb(data.length)}${info ? ` <span style="color:var(--mut)">(${info})</span>` : ""}<br><br><button class="btn" id="dl">⬇ Download ${name}</button><div id="dm" style="margin-top:10px;font-size:13px"></div></div>`;
+      $("#dl").onclick = async () => {
+        const r = await saveFile(name, data), m = $("#dm"); if (r.declined) { m.textContent = "Save cancelled."; return } if (!r.url) { m.textContent = "✅ Saved."; return }
+        const F = () => new File([r.blob], name, { type: r.type }), can = navigator.canShare && navigator.canShare({ files: [F()] });
+        m.innerHTML = `If the download didn't start: <a href="${r.url}" download="${name}" target="_blank" rel="noopener">save ${name}</a> · <a href="${r.url}" target="_blank" rel="noopener">open in new tab</a>${can ? ' · <a href="#" id="shr">share…</a>' : ""}`;
+        const sh = $("#shr"); if (sh) sh.onclick = async e => { e.preventDefault(); try { await navigator.share({ files: [F()] }) } catch (_) { } }
+      }
+    }
+    // ---- background reconstruction behind removed text: samples a 3px strip just outside left/right and interpolates row by row
+    const med = a => a.slice().sort((p, q) => p - q)[a.length >> 1];
+    function bgFill(c, x, y, w, h) {
+      const W = c.width, H = c.height; x = Math.max(3, Math.round(x)); y = Math.max(0, Math.round(y)); w = Math.max(2, Math.min(Math.round(w), W - x - 3)); h = Math.max(2, Math.min(Math.round(h), H - y));
+      const cx = c.getContext("2d"), L = cx.getImageData(x - 3, y, 3, h).data, R = cx.getImageData(x + w, y, 3, h).data, col = (D, r) => { const o = [0, 0, 0]; for (let i = 0; i < 3; i++)for (let ch = 0; ch < 3; ch++)o[ch] += D[(r * 3 + i) * 4 + ch] / 3; return o }, lc = [], rc = [];
+      for (let r = 0; r < h; r++) { lc.push(col(L, r)); rc.push(col(R, r)) }
+      const sm = A => A.map((_, r) => [0, 1, 2].map(ch => med(A.slice(Math.max(0, r - 3), r + 4).map(p => p[ch])))), sl = sm(lc), sr = sm(rc), all = sl.concat(sr),
+        mn = [0, 1, 2].map(ch => Math.min(...all.map(p => p[ch]))), mx = [0, 1, 2].map(ch => Math.max(...all.map(p => p[ch]))), m = [0, 1, 2].map(ch => Math.round(med(all.map(p => p[ch]))));
+      if (Math.max(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]) < 4) return { x, y, w, h, flat: true, hex: hx(m), rgb: m };
+      const p = mk(w, h), px = p.getContext("2d"), id = px.createImageData(w, h), d = id.data;
+      for (let r = 0; r < h; r++)for (let i = 0; i < w; i++) { const t = i / (w - 1), k = (r * w + i) * 4; for (let ch = 0; ch < 3; ch++)d[k + ch] = sl[r][ch] + (sr[r][ch] - sl[r][ch]) * t; d[k + 3] = 255 }
+      px.putImageData(id, 0, 0); return { x, y, w, h, flat: false, cv: p, rgb: m }
+    }
+    function inkBox(c, x, y, w, h, bg) {
+      x = Math.max(0, Math.floor(x)); y = Math.max(0, Math.floor(y)); w = Math.min(Math.ceil(w), c.width - x); h = Math.min(Math.ceil(h), c.height - y); if (w < 1 || h < 1) return null;
+      const d = c.getContext("2d").getImageData(x, y, w, h).data; let x0 = w, x1 = -1, y0 = h, y1 = -1, tc = [0, 0, 0], best = 0;
+      for (let j = 0; j < h; j++)for (let i = 0; i < w; i++) { const k = (j * w + i) * 4, m = Math.abs(d[k] - bg[0]) + Math.abs(d[k + 1] - bg[1]) + Math.abs(d[k + 2] - bg[2]); if (m > 60) { if (i < x0) x0 = i; if (i > x1) x1 = i; if (j < y0) y0 = j; if (j > y1) y1 = j } if (m > best) { best = m; tc = [d[k], d[k + 1], d[k + 2]] } }
+      return x1 < 0 ? null : { x: x + x0, y: y + y0, w: x1 - x0 + 1, h: y1 - y0 + 1, col: best > 80 ? hx(tc) : "#000000" }
+    }
+    // region that holds old text -> tight fill for exactly the ink, plus the detected text colour
+    function coverFor(c, x, y, w, h) { const b0 = bgFill(c, x, y, w, h), ink = inkBox(c, b0.x, b0.y, b0.w, b0.h, b0.rgb); if (!ink) return { fill: b0, col: "#000000" }; return { fill: bgFill(c, ink.x - 2, ink.y - 2, ink.w + 4, ink.h + 4), col: ink.col } }
+    const coverOp = (f, g) => f.flat ? { g, t: "cover", x: f.x, y: f.y, w: f.w, h: f.h, c: f.hex } : { g, t: "patch", x: f.x, y: f.y, w: f.w, h: f.h, cv: f.cv }, fillHex = f => f.flat ? f.hex : hx(f.rgb);
+    // ---- text box. Normal: movable + resizable (Add text). o.plain: fixed inline editor (Edit text). Size adjustable via b.setPx()
     function tbox(host, g, o) {
       const P = !!o.plain, b = document.createElement("div"); b.className = "bx" + (g.y < 30 ? " lo" : "") + (P ? " pl" : ""); Object.assign(b.style, { left: g.x + "px", top: g.y + "px", width: g.w + "px", height: g.h + "px", background: o.bg || "transparent" });
       b.innerHTML = (P ? "" : '<div class="bh"><span class="mv">✥ Move</span><button class="ok" title="Apply">✓</button><button class="no" title="Cancel">✕</button></div>') + '<textarea spellcheck="false"></textarea>' + (P ? "" : '<i class="rz" title="Resize"></i>');
-      const t = b.querySelector("textarea"); t.style.font = o.css; t.style.lineHeight = "1.2"; t.style.color = o.color; t.value = o.str || ""; if (P) t.wrap = "off";
-      let fin = 0; const done = ok => { if (fin) return; fin = 1; const r = { x: b.offsetLeft, y: b.offsetTop, w: b.offsetWidth, h: b.offsetHeight }, v = t.value; b.remove(); if (ok && v.trim()) o.ok(v, r); else if (o.cancel) o.cancel() }; b.flush = () => done(1);
+      const t = b.querySelector("textarea"); let px = o.size || 14; const apply = () => { t.style.font = `${o.italic ? "italic " : ""}${o.bold ? "bold " : ""}${px}px ${o.fam}`; t.style.lineHeight = "1.2" }; apply(); t.style.color = o.color; t.value = o.str || ""; if (P) t.wrap = "off";
+      b.setPx = v => { px = Math.max(5, v); apply(); if (P) b.style.height = Math.max(px * 1.45, 24) + "px" }; b.px = () => px;
+      let fin = 0; const done = ok => { if (fin) return; fin = 1; const r = { x: b.offsetLeft, y: b.offsetTop, w: b.offsetWidth, h: b.offsetHeight, size: px }, v = t.value; b.remove(); if (ok && v.trim()) o.ok(v, r); else if (o.cancel) o.cancel() }; b.flush = () => done(1);
       if (!P) {
         const drag = (el, f) => { el.onpointerdown = e => { e.preventDefault(); e.stopPropagation(); el.setPointerCapture(e.pointerId); const sx = e.clientX, sy = e.clientY, x0 = b.offsetLeft, y0 = b.offsetTop, w0 = b.offsetWidth, h0 = b.offsetHeight; el.onpointermove = ev => f(ev.clientX - sx, ev.clientY - sy, x0, y0, w0, h0) }; el.onpointerup = () => { el.onpointermove = null } };
         drag(b.querySelector(".mv"), (dx, dy, x0, y0) => { b.style.left = x0 + dx + "px"; b.style.top = y0 + dy + "px" }); drag(b.querySelector(".rz"), (dx, dy, x0, y0, w0, h0) => { b.style.width = Math.max(50, w0 + dx) + "px"; b.style.height = Math.max(26, h0 + dy) + "px" });
         b.querySelector(".ok").onclick = () => done(1); b.querySelector(".no").onclick = () => done(0)
-      } else t.onblur = () => done(1);
+      }
+      else t.onblur = e => { const n = e.relatedTarget; if (n && n.closest && n.closest(".tb")) return; done(1) };
       t.onkeydown = e => { if (e.key == "Escape") done(0); if (e.key == "Enter" && (P ? !e.shiftKey : (e.ctrlKey || e.metaKey))) { e.preventDefault(); done(1) } };
-      host.append(b); setTimeout(() => t.focus(), 0)
+      host.append(b); setTimeout(() => t.focus(), 0); return b
     }
     let E;
     function editor() {
@@ -600,44 +637,48 @@
       E = { f, buf, pdf: await pdfjsLib.getDocument({ data: buf.slice(0) }).promise, n: 1, sc: 1.4, ops: [], g: 0, mode: "text", items: [], done: {} };
       $("#ed").innerHTML = `<div class="tb">${[["text", "✏️ Edit text"], ["add", "🅰️ Add text"], ["hl", "🖍️ Highlight"], ["draw", "✍️ Draw / Sign"], ["white", "⬜ Whiteout"], ["redact", "⬛ Redact"], ["box", "▭ Box"]].map(m => `<button data-m="${m[0]}" class="${m[0] == "text" ? "on" : ""}">${m[1]}</button>`).join("")}</div>
  <div class="tb"><input type="text" id="fq" placeholder="Find text (exact or similar)…" style="flex:2;min-width:150px"><input type="text" id="rq" placeholder="Replace with (optional)" style="flex:2;min-width:150px"><button id="fb">🔍 Find</button><button id="ra">Replace all exact</button></div><div id="rs" class="rs">Tip: Edit text — click a dotted line, type, press Enter. Add text — drops a box you can move (✥) and resize (corner); ✓ applies, and you can click added text again to move it.</div>
- <div class="tb"><input type="color" id="col" value="#000000"><label>Size <input type="number" id="fs" value="14" style="width:64px"></label><button id="un">↩ Undo</button><span style="flex:1"></span><button id="pv">◀</button><span id="pn"></span><button id="nx">▶</button></div>
+ <div class="tb"><input type="color" id="col" value="#000000"><label>Size <input type="number" id="fs" value="14" style="width:64px"></label><button id="fm" title="Smaller text">A−</button><button id="fp" title="Bigger text">A+</button><button id="un">↩ Undo</button><span style="flex:1"></span><button id="pv">◀</button><span id="pn"></span><button id="nx">▶</button></div>
  <div class="stage"><div id="pg" style="position:relative;margin:auto"><canvas id="cv"></canvas><div id="ov"></div></div></div><button class="btn" id="sv" style="margin-top:14px">Save edited PDF</button><div id="out"></div>`;
       document.querySelectorAll(".tb [data-m]").forEach(b => b.onclick = () => { flushBox(); E.mode = b.dataset.m; document.querySelectorAll(".tb [data-m]").forEach(x => x.classList.toggle("on", x == b)); paint() });
       $("#pv").onclick = () => { flushBox(); if (E.n > 1) { E.n--; showPage() } }; $("#nx").onclick = () => { flushBox(); if (E.n < E.pdf.numPages) { E.n++; showPage() } };
       $("#un").onclick = () => { flushBox(); if (!E.ops.length) return; const g = E.ops[E.ops.length - 1].g; E.ops = E.ops.filter(x => x.g != g); for (const k in E.done) if (E.done[k] == g) delete E.done[k]; paint() };
-      $("#ov").onpointerdown = down; $("#fb").onclick = find; $("#fq").onkeydown = e => { if (e.key == "Enter") find() }; $("#ra").onclick = repAll; $("#rs").onclick = e => { const d = e.target.closest(".rr"); if (d) goTo(E.res[d.dataset.k]) }; $("#sv").onclick = save; showPage()
+      $("#ov").onpointerdown = down;
+      const bump = f => { const b = document.querySelector(".bx"); if (b && b.setPx) { b.setPx(b.px() * f); $("#fs").value = Math.round(b.px() / E.sc * 10) / 10 } };
+      $("#fm").onclick = () => bump(.92); $("#fp").onclick = () => bump(1.08); $("#fm").onmousedown = $("#fp").onmousedown = e => e.preventDefault();
+      $("#fs").oninput = e => { const b = document.querySelector(".bx"), v = +e.target.value; if (b && b.setPx && v > 0) b.setPx(v * E.sc) }; $("#fs").onkeydown = e => { if (e.key == "Enter") flushBox() }; $("#fb").onclick = find; $("#fq").onkeydown = e => { if (e.key == "Enter") find() }; $("#ra").onclick = repAll; $("#rs").onclick = e => { const d = e.target.closest(".rr"); if (d) goTo(E.res[d.dataset.k]) }; $("#sv").onclick = save; showPage()
     }
     async function showPage() {
-      const pg = await E.pdf.getPage(E.n), vp = pg.getViewport({ scale: E.sc }), c = $("#cv"); c.width = vp.width; c.height = vp.height; $("#pg").style.width = vp.width + "px";
-      await pg.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise; E.pw = vp.width / E.sc; $("#pn").textContent = `Page ${E.n} / ${E.pdf.numPages}`;
-      E.items = await getLines(E.n); paint()
+      const tok = E.tok = (E.tok || 0) + 1, pg = await E.pdf.getPage(E.n), vp = pg.getViewport({ scale: E.sc }), c = $("#cv"); if (E.rt) { try { E.rt.cancel() } catch (e) { } }
+      c.width = vp.width; c.height = vp.height; $("#pg").style.width = vp.width + "px"; E.rt = pg.render({ canvasContext: c.getContext("2d"), viewport: vp }); try { await E.rt.promise } catch (e) { return }
+      if (tok != E.tok) return; E.pw = vp.width / E.sc; $("#pn").textContent = `Page ${E.n} / ${E.pdf.numPages}`; E.items = await getLines(E.n, true); if (tok == E.tok) paint()
     }
+    const rs = x => `left:${x.x * E.sc}px;top:${x.y * E.sc}px;width:${x.w * E.sc}px;height:${x.h * E.sc}px;${x.k == "box" ? `border:2px solid ${x.c}` : `background:${x.c}`};${x.k == "hl" ? "opacity:.35;mix-blend-mode:multiply" : ""}`;
     function paint() {
       const s = E.sc, P = E.n; let h = "", sv = "";
       E.ops.forEach((x, ix) => {
-        if (x.p != P) return; if (x.t == "rect") h += `<div class="r" style="left:${x.x * s}px;top:${x.y * s}px;width:${x.w * s}px;height:${x.h * s}px;${x.k == "box" ? `border:2px solid ${x.c}` : `background:${x.c}`};${x.k == "hl" ? "opacity:.35;mix-blend-mode:multiply" : ""}"></div>`;
+        if (x.p != P) return;
+        if (x.t == "rect") h += `<div class="r" style="${rs(x)}"></div>`;
+        else if (x.t == "patch") h += `<img class="r" src="${x.url}" style="left:${x.x * s}px;top:${x.y * s}px;width:${x.w * s}px;height:${x.h * s}px">`;
         else if (x.t == "text") h += `<div class="tx" data-o="${ix}" style="left:${x.x * s}px;top:${x.y * s}px;width:${x.w * s}px;font-size:${x.size * s}px;line-height:1.2;white-space:pre-wrap;font-family:${FAM[x.f.fam]};font-weight:${x.f.b ? 700 : 400};font-style:${x.f.i ? "italic" : "normal"};color:${x.c};pointer-events:${(E.mode == "add" && !x.ed) || (E.mode == "text" && x.ed) ? "auto" : "none"};cursor:move">${esc(x.str)}</div>`;
         else sv += `<polyline points="${x.pts.map(q => q[0] * s + "," + q[1] * s).join(" ")}" fill="none" stroke="${x.c}" stroke-width="${x.w * s}" stroke-linecap="round" stroke-linejoin="round"/>`
       });
       if (E.mode == "text") E.items.forEach(it => { if (!E.done[P + "_" + it.i]) h += `<div class="ib" data-i="${it.i}" style="left:${it.x * s}px;top:${(it.y - it.size * .9) * s}px;width:${it.w * s}px;height:${it.size * 1.2 * s}px"></div>` });
       $("#ov").innerHTML = h + `<svg class="pa">${sv}</svg>`
     }
-    function inp(x, top, w, size, f, c, bg, str, cb, cn, h, pl) { const s = E.sc; tbox($("#pg"), { x: x * s, y: Math.max(0, top * s), w: Math.max(80, w * s), h: Math.max((h || size * 1.4) * s, 30) }, { str, css: `${f.i ? "italic " : ""}${f.b ? "bold " : ""}${size * s}px ${FAM[f.fam]}`, color: c, bg, plain: pl, ok: (v, r) => { cb(v, { x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s }) }, cancel: cn }) }
-    function reopen(ix) { const x = E.ops[ix]; if (!x || x.t != "text") return; E.ops.splice(ix, 1); paint(); inp(x.x, x.y, x.w, x.size, x.f, x.c, "transparent", x.str, (v, r) => { E.ops.push({ ...x, str: v, x: r.x, y: r.y, w: r.w, h: r.h }); paint() }, () => { E.ops.splice(ix, 0, x); paint() }, x.h, x.ed) }
-    function sample(it) {
-      const s = E.sc, c = $("#cv"), ctx = c.getContext("2d"), bx = Math.min(c.width - 1, Math.max(0, Math.floor(it.x * s))), by = Math.min(c.height - 1, Math.max(0, Math.floor((it.y - it.size) * s))), bw = Math.max(1, Math.min(Math.ceil(it.w * s), c.width - bx)), bh = Math.max(1, Math.min(Math.ceil(it.size * 1.25 * s), c.height - by));
-      const d = ctx.getImageData(bx, by, bw, bh).data, b0 = [d[0], d[1], d[2]]; let best = 0, tc = [0, 0, 0];
-      for (let k = 0; k < d.length; k += 4) { const m = Math.abs(d[k] - b0[0]) + Math.abs(d[k + 1] - b0[1]) + Math.abs(d[k + 2] - b0[2]); if (m > best) { best = m; tc = [d[k], d[k + 1], d[k + 2]] } }
-      return { bg: hx(b0), col: best > 60 ? hx(tc) : "#000000" }
+    function inp(x, top, w, size, f, c, bg, str, cb, cn, h, pl) { const s = E.sc; tbox($("#pg"), { x: x * s, y: Math.max(0, top * s), w: Math.max(80, w * s), h: Math.max((h || size * 1.4) * s, 30) }, { str, size: size * s, fam: FAM[f.fam], bold: f.b, italic: f.i, color: c, bg, plain: pl, ok: (v, r) => cb(v, { x: r.x / s, y: r.y / s, w: r.w / s, h: r.h / s, size: r.size / s }), cancel: cn }); $("#fs").value = Math.round(size * 10) / 10 }
+    function reopen(ix) { const x = E.ops[ix]; if (!x || x.t != "text") return; E.ops.splice(ix, 1); paint(); inp(x.x, x.y, x.w, x.size, x.f, x.c, "transparent", x.str, (v, r) => { E.ops.push({ ...x, str: v, x: r.x, y: r.y, w: r.w, h: r.h, size: r.size }); paint() }, () => { E.ops.splice(ix, 0, x); paint() }, x.h, x.ed) }
+    function commit(it, v, r, cv0) {
+      const s = E.sc, cv = cv0 || coverFor($("#cv"), it.x * s - 2, (it.y - it.size) * s, it.w * s + 4, it.size * 1.3 * s), f = cv.fill, g = ++E.g, w = r ? r.w : Math.max(it.w + it.size * 3, E.pw - it.x - 4), sz = r && r.size ? r.size : it.size;
+      const rect = { x: f.x / s, y: f.y / s, w: f.w / s, h: f.h / s }, op = f.flat ? { t: "rect", k: "cover", c: f.hex, ...rect } : { t: "patch", cv: f.cv, url: f.cv.toDataURL(), ...rect };
+      E.ops.push({ g, p: E.n, ...op }, { g, p: E.n, t: "text", x: r ? r.x : it.x, y: r ? r.y : it.y - it.size * .95, w, h: r ? r.h : sz * 1.3, size: sz, f: it.font, c: cv.col, str: v, ed: 1 }); E.done[E.n + "_" + it.i] = g
     }
-    function commit(it, v, r) { const { bg, col } = sample(it), g = ++E.g, w = r ? r.w : Math.max(it.w + it.size * 3, E.pw - it.x - 4); E.ops.push({ g, p: E.n, t: "rect", k: "cover", x: it.x - 1, y: it.y - it.size * .95, w: it.w + 4, h: it.size * 1.3, c: bg }, { g, p: E.n, t: "text", x: r ? r.x : it.x, y: r ? r.y : it.y - it.size * .95, w, h: r ? r.h : it.size * 1.3, size: it.size, f: it.font, c: col, str: v, ed: 1 }); E.done[E.n + "_" + it.i] = g }
-    function editItem(it, pre) { const { bg, col } = sample(it); inp(it.x, it.y - it.size * .95, Math.max(it.w + it.size * 3, E.pw - it.x - 10), it.size, it.font, col, bg, pre ?? it.str, (v, r) => { commit(it, v, r); paint() }, null, it.size * 1.3, 1) }
-    async function getLines(n) {
-      const pg = await E.pdf.getPage(n), vp = pg.getViewport({ scale: E.sc }), ct = await pg.getTextContent(), s = E.sc;
+    function editItem(it, pre) { const s = E.sc, cv = coverFor($("#cv"), it.x * s - 2, (it.y - it.size) * s, it.w * s + 4, it.size * 1.3 * s); inp(it.x, it.y - it.size * .95, Math.max(it.w + it.size * 3, E.pw - it.x - 10), it.size, it.font, cv.col, fillHex(cv.fill), pre ?? it.str, (v, r) => { commit(it, v, r, cv); paint() }, null, it.size * 1.3, 1) }
+    async function getLines(n, fresh) {
+      if (!fresh && E.lc && E.lc[n]) return E.lc[n]; const pg = await E.pdf.getPage(n), vp = pg.getViewport({ scale: E.sc }), ct = await pg.getTextContent(), s = E.sc;
       const its = ct.items.filter(i => i.str.trim()).map(it => { const t = pdfjsLib.Util.transform(vp.transform, it.transform); let nm = ""; try { nm = pg.commonObjs.get(it.fontName).name || "" } catch (e) { } nm = (nm + " " + (ct.styles[it.fontName]?.fontFamily || "")).toLowerCase(); return { str: it.str, x: t[4] / s, y: t[5] / s, w: it.width, size: Math.hypot(t[0], t[1]) / s, font: matchFont(nm) } });
       const rows = []; its.forEach(it => { const r = rows.find(r => Math.abs(r.y - it.y) < it.size * .4); r ? r.p.push(it) : rows.push({ y: it.y, p: [it] }) }); rows.sort((a, b) => a.y - b.y); const out = [];
       rows.forEach(r => { r.p.sort((a, b) => a.x - b.x); let cur = null; r.p.forEach(p => { const gap = cur ? p.x - (cur.x + cur.w) : 0; if (cur && gap < p.size * 2) { cur.str += (gap > p.size * .2 && !/\s$/.test(cur.str) && !/^\s/.test(p.str) ? " " : "") + p.str; cur.w = p.x + p.w - cur.x } else { cur = { ...p }; out.push(cur) } }) });
-      out.forEach((l, i) => l.i = i); return out
+      out.forEach((l, i) => l.i = i); (E.lc = E.lc || {})[n] = out; return out
     }
     function fz(q, t) { const m = q.length, n = t.length; let prev = new Array(n + 1).fill(0); for (let i = 1; i <= m; i++) { const c = [i]; for (let j = 1; j <= n; j++)c[j] = Math.min(prev[j] + 1, c[j - 1] + 1, prev[j - 1] + (q[i - 1] == t[j - 1] ? 0 : 1)); prev = c } return 1 - Math.min(...prev) / m }
     const rx = q => new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+"), "ig");
@@ -660,13 +701,16 @@
       flushBox(); const ov = $("#ov"), r = ov.getBoundingClientRect(), X = (e.clientX - r.left) / E.sc, Y = (e.clientY - r.top) / E.sc, m = E.mode, col = $("#col").value;
       const tx = e.target.closest(".tx"); if (tx && (m == "text" || m == "add")) { e.preventDefault(); return reopen(+tx.dataset.o) }
       if (m == "text") { e.preventDefault(); const b = e.target.closest(".ib"); if (b) editItem(E.items[b.dataset.i]); return }
-      if (m == "add") { const sz = +$("#fs").value || 14, f = { fam: 0, b: 0, i: 0 }; e.preventDefault(); inp(X, Y, 240 / E.sc, sz, f, col, "transparent", "", (v, r) => { E.ops.push({ g: ++E.g, p: E.n, t: "text", x: r.x, y: r.y, w: r.w, h: r.h, size: sz, f, c: col, str: v }); paint() }); return }
-      const g = ++E.g; let op;
-      if (m == "draw") op = { g, p: E.n, t: "path", c: col, w: 2.5, pts: [[X, Y]] };
-      else { const k = { hl: "hl", white: "cover", redact: "redact", box: "box" }[m]; op = { g, p: E.n, t: "rect", k, x: X, y: Y, w: 0, h: 0, x0: X, y0: Y, c: k == "hl" ? "#ffe600" : k == "cover" ? "#ffffff" : k == "redact" ? "#000000" : col } }
-      E.ops.push(op); ov.setPointerCapture(e.pointerId);
-      ov.onpointermove = ev => { const x = (ev.clientX - r.left) / E.sc, y = (ev.clientY - r.top) / E.sc; if (op.t == "path") op.pts.push([x, y]); else { op.x = Math.min(x, op.x0); op.y = Math.min(y, op.y0); op.w = Math.abs(x - op.x0); op.h = Math.abs(y - op.y0) } paint() };
-      ov.onpointerup = () => { ov.onpointermove = ov.onpointerup = null; if ((op.t == "rect" && op.w < 2) || (op.t == "path" && op.pts.length < 2)) E.ops.splice(E.ops.indexOf(op), 1); paint() }
+      if (m == "add") { const sz = +$("#fs").value || 14, f = { fam: 0, b: 0, i: 0 }; e.preventDefault(); inp(X, Y, 240 / E.sc, sz, f, col, "transparent", "", (v, r) => { E.ops.push({ g: ++E.g, p: E.n, t: "text", x: r.x, y: r.y, w: r.w, h: r.h, size: r.size, f, c: col, str: v }); paint() }); return }
+      const g = ++E.g, sc = E.sc; let op, el, raf = 0;
+      if (m == "draw") { op = { g, p: E.n, t: "path", c: col, w: 2.5, pts: [[X, Y]] }; el = document.createElementNS("http://www.w3.org/2000/svg", "svg"); el.setAttribute("class", "pa"); el.innerHTML = `<polyline fill="none" stroke="${col}" stroke-width="${2.5 * sc}" stroke-linecap="round" stroke-linejoin="round" points="${X * sc},${Y * sc}"/>` }
+      else { const k = { hl: "hl", white: "cover", redact: "redact", box: "box" }[m]; op = { g, p: E.n, t: "rect", k, x: X, y: Y, w: 0, h: 0, x0: X, y0: Y, c: k == "hl" ? "#ffe600" : k == "cover" ? "#ffffff" : k == "redact" ? "#000000" : col }; el = document.createElement("div"); el.className = "r"; el.style.cssText = rs(op) }
+      ov.append(el); ov.setPointerCapture(e.pointerId);
+      ov.onpointermove = ev => {
+        const x = (ev.clientX - r.left) / sc, y = (ev.clientY - r.top) / sc; if (op.t == "path") { op.pts.push([x, y]); const pl = el.firstChild; pl.setAttribute("points", pl.getAttribute("points") + " " + x * sc + "," + y * sc) }
+        else { op.x = Math.min(x, op.x0); op.y = Math.min(y, op.y0); op.w = Math.abs(x - op.x0); op.h = Math.abs(y - op.y0); if (!raf) raf = requestAnimationFrame(() => { raf = 0; el.style.cssText = rs(op) }) }
+      };
+      ov.onpointerup = () => { ov.onpointermove = ov.onpointerup = null; cancelAnimationFrame(raf); el.remove(); if (!((op.t == "rect" && op.w < 2) || (op.t == "path" && op.pts.length < 2))) E.ops.push(op); paint() }
     }
     async function save() {
       flushBox(); const b = $("#sv"), o = $("#out"); b.disabled = true; b.textContent = "Saving…"; o.innerHTML = "";
@@ -680,17 +724,14 @@
           doc.removePage(p - 1); doc.insertPage(p - 1, [W, H]).drawImage(im, { x: 0, y: 0, width: W, height: H })
         }
         for (const x of E.ops) {
-          const pg = doc.getPage(x.p - 1), H = pg.getSize().height, c = hexc(x.c);
+          const pg = doc.getPage(x.p - 1), H = pg.getSize().height, c = x.c ? hexc(x.c) : 0;
           if (x.t == "text") { const f = await gf(x.f); wrap(x.str, x.w, t => f.widthOfTextAtSize(t, x.size)).forEach((l, i) => pg.drawText(l, { x: x.x, y: H - (x.y + x.size * .95 + i * x.size * 1.2), size: x.size, font: f, color: c })) }
+          else if (x.t == "patch") { const im = await doc.embedPng(new Uint8Array(await (await tb(x.cv, "image/png")).arrayBuffer())); pg.drawImage(im, { x: x.x, y: H - x.y - x.h, width: x.w, height: x.h }) }
           else if (x.t == "rect") pg.drawRectangle(x.k == "box" ? { x: x.x, y: H - x.y - x.h, width: x.w, height: x.h, borderColor: c, borderWidth: 1.5 } : { x: x.x, y: H - x.y - x.h, width: x.w, height: x.h, color: c, opacity: x.k == "hl" ? .35 : 1 });
           else for (let i = 1; i < x.pts.length; i++)pg.drawLine({ start: { x: x.pts[i - 1][0], y: H - x.pts[i - 1][1] }, end: { x: x.pts[i][0], y: H - x.pts[i][1] }, thickness: x.w, color: c, lineCap: 1 })
         }
         const data = await doc.save();
-        o.innerHTML = `<div class="msg ok">✅ Done! edited.pdf · ${kb(data.length)}<br><br><button class="btn" id="dl">⬇ Download edited.pdf</button></div>`;
-        $("#dl").onclick = async () => {
-          const d = await claude.use("downloads"); if (!d) { o.insertAdjacentHTML("beforeend", `<div class="msg">Downloads aren't available in this view.</div>`); return }
-          try { await d.save({ filename: "edited.pdf", data }) } catch (e) { if (e.code != "declined") o.insertAdjacentHTML("beforeend", `<div class="msg">Could not save: ${e.message}</div>`) }
-        }
+        showDone(o, "edited.pdf", data)
       }
       catch (e) { o.innerHTML = `<div class="msg">⚠️ ${/encode/i.test(e.message) ? "Some characters aren't supported by the matched standard font (Latin characters only). " + e.message : e.message}</div>` }
       b.disabled = false; b.textContent = "Save edited PDF"
@@ -782,44 +823,52 @@
       const dz = $("#dz"), fi = $("#fi"); dz.onclick = () => fi.click(); fi.onchange = () => openIE(fi.files[0]); dz.ondragover = e => e.preventDefault(); dz.ondrop = e => { e.preventDefault(); openIE(e.dataTransfer.files[0]) }
     }
     async function openIE(f) {
-      if (!f) return; $("#dz").style.display = "none"; IE = { img: await createImageBitmap(f), ops: [], mode: "edit", g: 0, k: 1 };
+      if (!f) return; $("#dz").style.display = "none"; const bmp = await createImageBitmap(f), kk = 4096 / Math.max(bmp.width, bmp.height); IE = { img: kk < 1 ? await createImageBitmap(bmp, { resizeWidth: Math.round(bmp.width * kk), resizeHeight: Math.round(bmp.height * kk), resizeQuality: "high" }) : bmp, ops: [], mode: "edit", g: 0, k: 1 };
       $("#ed").innerHTML = `<div class="tb">${[["edit", "✏️ Edit text"], ["add", "🅰️ Add text"], ["pix", "🔳 Pixelate"], ["cover", "⬜ Erase"], ["draw", "✍️ Draw"], ["box", "▭ Box"]].map(m => `<button data-m="${m[0]}" class="${m[0] == "edit" ? "on" : ""}">${m[1]}</button>`).join("")}</div>
- <div class="tb"><input type="color" id="icol" value="#000000" title="Text/pen colour"><label>Size <input type="number" id="isz" placeholder="auto" style="width:70px"></label><select id="ifont" style="width:auto"><option value="0">Sans</option><option value="1">Serif</option><option value="2">Mono</option><option value="3">Impact</option></select><label><input type="checkbox" id="ib"> Bold</label><label><input type="checkbox" id="ii"> Italic</label><button id="iun">↩ Undo</button><button id="ird">🔎 Read text (AI)</button></div>
+ <div class="tb"><input type="color" id="icol" value="#000000" title="Text/pen colour"><label>Size <input type="number" id="isz" placeholder="auto" style="width:70px"></label><button id="ifm" title="Smaller text">A−</button><button id="ifp" title="Bigger text">A+</button><select id="ifont" style="width:auto"><option value="0">Sans</option><option value="1">Serif</option><option value="2">Mono</option><option value="3">Impact</option></select><label><input type="checkbox" id="ib"> Bold</label><label><input type="checkbox" id="ii"> Italic</label><button id="iun">↩ Undo</button><button id="ird">🔎 Read text (AI)</button></div>
  <div class="rs" id="irs"></div>
  <div class="stage" style="text-align:center"><div id="iw" style="position:relative;display:inline-block;max-width:100%"><canvas id="ic" style="display:block;max-width:100%;height:auto"></canvas><div id="iov"></div><div id="sel" style="position:absolute;display:none;border:2px dashed var(--ac);background:rgba(229,50,45,.12);pointer-events:none"></div></div></div>
  <div class="tb" style="margin-top:12px"><select id="ifmt" style="width:auto"><option value="image/png">PNG</option><option value="image/jpeg">JPG</option><option value="image/webp">WebP</option></select><button class="btn" id="isv" style="flex:1;width:auto">Save image</button></div><div id="out"></div>`;
-      const c = $("#ic"); c.width = IE.img.width; c.height = IE.img.height; IE.done = {}; redraw(); IE.lines = detectLines(c); showLines(); $("#irs").textContent = IE.lines.length ? `Found ${IE.lines.length} text line(s) — in Edit text mode click a dotted line, type, press Enter. Press “Read text (AI)” to pre-fill the existing text and auto-match its font. Add text drops a movable, resizable box.` : "No text lines auto-detected — in Edit text mode, drag a box over the text you want to change."; $("#ird").onclick = readText;
+      const c = $("#ic"); c.width = IE.img.width; c.height = IE.img.height; IE.done = {}; redraw(); IE.lines = []; IE.k = c.width / (c.getBoundingClientRect().width || c.width); $("#irs").textContent = "Scanning for text…";
+      setTimeout(() => { IE.lines = detectLines(c); showLines(); $("#irs").textContent = IE.lines.length ? `Found ${IE.lines.length} text line(s) — in Edit text mode click a dotted line, type, press Enter. Use A−/A+ to adjust the size. “Read text (AI)” pre-fills the existing text and auto-matches its font. Add text drops a movable, resizable box.` : "No text lines auto-detected — in Edit text mode, drag a box over the text you want to change." }, 30);
+      const bump = f => { const b = document.querySelector(".bx"); if (b && b.setPx) { b.setPx(b.px() * f); $("#isz").value = Math.round(b.px() * IE.k) } }; $("#ifm").onclick = () => bump(.92); $("#ifp").onclick = () => bump(1.08); $("#ifm").onmousedown = $("#ifp").onmousedown = e => e.preventDefault();
+      $("#isz").oninput = e => { const b = document.querySelector(".bx"), v = +e.target.value; if (b && b.setPx && v > 0) b.setPx(v / IE.k) }; $("#isz").onkeydown = e => { if (e.key == "Enter") flushBox() };
+      $("#ird").onclick = readText;
       document.querySelectorAll(".tb [data-m]").forEach(b => b.onclick = () => { flushBox(); IE.mode = b.dataset.m; showLines(); document.querySelectorAll(".tb [data-m]").forEach(x => x.classList.toggle("on", x == b)) });
-      $("#icol").oninput = () => IE.manual = 1; $("#iun").onclick = () => { flushBox(); if (!IE.ops.length) return; const g = IE.ops[IE.ops.length - 1].g; IE.ops = IE.ops.filter(x => x.g != g); for (const k in IE.done) if (IE.done[k] == g) delete IE.done[k]; redraw() }; $("#iov").onpointerdown = idown; $("#isv").onclick = isave
+      $("#icol").oninput = () => IE.manual = 1; $("#iun").onclick = () => { flushBox(); if (!IE.ops.length) return; const g = IE.ops[IE.ops.length - 1].g; IE.ops = IE.ops.filter(x => x.g != g); for (const k in IE.done) if (IE.done[k] == g) delete IE.done[k]; redraw(); showLines() }; $("#iov").onpointerdown = idown; $("#isv").onclick = isave
     }
     function dop(x, c) {
-      if (x.t == "cover") { c.fillStyle = x.c; c.fillRect(x.x, x.y, x.w, x.h) } else if (x.t == "box") { c.strokeStyle = x.c; c.lineWidth = Math.max(2, IE.img.width / 300); c.strokeRect(x.x, x.y, x.w, x.h) }
+      if (x.t == "cover") { c.fillStyle = x.c; c.fillRect(x.x, x.y, x.w, x.h) } else if (x.t == "patch") c.drawImage(x.cv, x.x, x.y)
+      else if (x.t == "box") { c.strokeStyle = x.c; c.lineWidth = Math.max(2, IE.img.width / 300); c.strokeRect(x.x, x.y, x.w, x.h) }
       else if (x.t == "pix") { const k = Math.max(4, Math.round(Math.min(x.w, x.h) / 8)), t = mk(x.w / k, x.h / k); t.getContext("2d").drawImage(c.canvas, x.x, x.y, x.w, x.h, 0, 0, t.width, t.height); c.imageSmoothingEnabled = false; c.drawImage(t, 0, 0, t.width, t.height, x.x, x.y, x.w, x.h); c.imageSmoothingEnabled = true }
       else if (x.t == "text") { c.fillStyle = x.c; c.font = ifc(x.f, x.size); c.textBaseline = "alphabetic"; wrap(x.str, x.w, t => c.measureText(t).width).forEach((l, i) => c.fillText(l, x.x, x.y + x.size * .95 + i * x.size * 1.2)) }
       else { c.strokeStyle = x.c; c.lineWidth = x.w; c.lineCap = c.lineJoin = "round"; c.beginPath(); x.pts.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); c.stroke() }
     }
-    function redraw() { const c = $("#ic").getContext("2d"); c.drawImage(IE.img, 0, 0); IE.ops.forEach(x => dop(x, c)); if (IE.lines) showLines() }
+    function redraw() { const c = $("#ic").getContext("2d"); c.drawImage(IE.img, 0, 0); IE.ops.forEach(x => dop(x, c)) }
     function pt(e) { const r = $("#ic").getBoundingClientRect(), k = $("#ic").width / r.width; IE.k = k; return [(e.clientX - r.left) * k, (e.clientY - r.top) * k, k] }
-    function samp(o) {
-      const c = $("#ic"), x = Math.max(0, Math.floor(o.x)), y = Math.max(0, Math.floor(o.y)), w = Math.max(1, Math.min(Math.floor(o.w), c.width - x)), h = Math.max(1, Math.min(Math.floor(o.h), c.height - y)), d = c.getContext("2d").getImageData(x, y, w, h).data, R = [], G = [], B = [];
-      for (let j = 0; j < h; j++)for (let i = 0; i < w; i++)if (i < 2 || j < 2 || i >= w - 2 || j >= h - 2) { const k = (j * w + i) * 4; R.push(d[k]); G.push(d[k + 1]); B.push(d[k + 2]) }
-      const md = a => a.sort((p, q) => p - q)[a.length >> 1], bg = [md(R), md(G), md(B)]; let best = 0, tc = [0, 0, 0];
-      for (let k = 0; k < d.length; k += 4) { const m = Math.abs(d[k] - bg[0]) + Math.abs(d[k + 1] - bg[1]) + Math.abs(d[k + 2] - bg[2]); if (m > best) { best = m; tc = [d[k], d[k + 1], d[k + 2]] } } return { bg: hx(bg), col: best > 80 ? hx(tc) : "#000000" }
-    }
-    function itxt(x, top, w, size, f, c, bg, str, cb, cn, h, pl) { const k = IE.k; tbox($("#iw"), { x: x / k, y: Math.max(0, top / k), w: Math.max(80, w / k), h: Math.max((h || size * 1.4) / k, 30) }, { str, css: ifc(f, size / k), color: c, bg, plain: pl, ok: (v, r) => cb(v, { x: r.x * k, y: r.y * k, w: r.w * k, h: r.h * k }), cancel: cn }) }
+    function itxt(x, top, w, size, f, c, bg, str, cb, cn, h, pl) { const k = IE.k, b = tbox($("#iw"), { x: x / k, y: Math.max(0, top / k), w: Math.max(80, w / k), h: Math.max((h || size * 1.4) / k, 30) }, { str, size: size / k, fam: IFAM[f.f], bold: f.b, italic: f.i, color: c, bg, plain: pl, ok: (v, r) => cb(v, { x: r.x * k, y: r.y * k, w: r.w * k, h: r.h * k, size: r.size * k }), cancel: cn }); $("#isz").value = Math.round(size); return b }
     function idown(e) {
-      flushBox(); e.preventDefault(); const [X, Y] = pt(e), m = IE.mode, iov = $("#iov"), col = $("#icol").value, F = () => ({ f: +$("#ifont").value, b: $("#ib").checked, i: $("#ii").checked });
-      if (m == "add" || m == "edit") { const ix = IE.ops.map(o => o.t == "text" && !!o.ed == (m == "edit") && X >= o.x && X <= o.x + o.w && Y >= o.y && Y <= o.y + o.h).lastIndexOf(true); if (ix >= 0) { const o = IE.ops.splice(ix, 1)[0]; redraw(); itxt(o.x, o.y, o.w, o.size, o.f, o.c, "transparent", o.str, (v, g) => { IE.ops.push({ ...o, str: v, x: g.x, y: g.y, w: g.w, h: g.h }); redraw() }, () => { IE.ops.splice(ix, 0, o); redraw() }, o.h, !!o.ed); return } }
-      if (m == "add") { const sz = +$("#isz").value || Math.round(IE.img.height / 20), f = F(); itxt(X, Y, Math.round(IE.img.width / 3), sz, f, col, "transparent", "", (v, g) => { IE.ops.push({ g: ++IE.g, t: "text", x: g.x, y: g.y, w: g.w, h: g.h, size: sz, f, c: col, str: v }); redraw() }); return }
-      const hl = m == "edit" ? IE.lines.findIndex((l, i) => !IE.done[i] && X >= l.x - 3 && X <= l.x + l.w + 3 && Y >= l.y - 3 && Y <= l.y + l.h + 3) : -1; const g = ++IE.g; let op = m == "draw" ? { g, t: "path", c: col, w: Math.max(3, IE.img.width / 250), pts: [[X, Y]] } : { g, t: m == "edit" ? "cover" : m, x: X, y: Y, w: 0, h: 0, x0: X, y0: Y, c: col };
-      if (m == "draw" || m == "box") IE.ops.push(op); iov.setPointerCapture(e.pointerId);
-      iov.onpointermove = ev => { const [x, y, k] = pt(ev); if (op.t == "path") { op.pts.push([x, y]); redraw() } else { op.x = Math.min(x, op.x0); op.y = Math.min(y, op.y0); op.w = Math.abs(x - op.x0); op.h = Math.abs(y - op.y0); if (m == "box") redraw(); else { const s = $("#sel").style; s.display = "block"; s.left = op.x / k + "px"; s.top = op.y / k + "px"; s.width = op.w / k + "px"; s.height = op.h / k + "px" } } };
+      flushBox(); e.preventDefault(); const [X, Y] = pt(e), m = IE.mode, iov = $("#iov"), col = $("#icol").value, ic = $("#ic"), c = ic.getContext("2d"), F = () => ({ f: +$("#ifont").value, b: $("#ib").checked ? 1 : 0, i: $("#ii").checked ? 1 : 0 });
+      if (m == "add" || m == "edit") {
+        const ix = IE.ops.map(o => o.t == "text" && !!o.ed == (m == "edit") && X >= o.x && X <= o.x + o.w && Y >= o.y && Y <= o.y + o.h).lastIndexOf(true);
+        if (ix >= 0) { const o = IE.ops.splice(ix, 1)[0]; redraw(); itxt(o.x, o.y, o.w, o.size, o.f, o.c, "transparent", o.str, (v, g) => { const n = { ...o, str: v, x: g.x, y: g.y, w: g.w, h: g.h, size: g.size }; IE.ops.push(n); dop(n, c) }, () => { IE.ops.splice(ix, 0, o); dop(o, c) }, o.h, !!o.ed); return }
+      }
+      if (m == "add") { const sz = +$("#isz").value || Math.round(IE.img.height / 20), f = F(); itxt(X, Y, Math.round(IE.img.width / 3), sz, f, col, "transparent", "", (v, g) => { const n = { g: ++IE.g, t: "text", x: g.x, y: g.y, w: g.w, h: g.h, size: g.size, f, c: col, str: v }; IE.ops.push(n); dop(n, c) }); return }
+      const hl = m == "edit" ? IE.lines.findIndex((l, i) => !IE.done[i] && X >= l.x - 3 && X <= l.x + l.w + 3 && Y >= l.y - 3 && Y <= l.y + l.h + 3) : -1, g = ++IE.g; let op, raf = 0;
+      if (m == "draw") { op = { g, t: "path", c: col, w: Math.max(3, IE.img.width / 250), pts: [[X, Y]] }; c.strokeStyle = col; c.lineWidth = op.w; c.lineCap = c.lineJoin = "round" } else op = { g, t: m == "edit" ? "cover" : m, x: X, y: Y, w: 0, h: 0, x0: X, y0: Y, c: col };
+      iov.setPointerCapture(e.pointerId);
+      iov.onpointermove = ev => {
+        const [x, y, k] = pt(ev); if (op.t == "path") { const q = op.pts[op.pts.length - 1]; op.pts.push([x, y]); c.beginPath(); c.moveTo(q[0], q[1]); c.lineTo(x, y); c.stroke() }
+        else { op.x = Math.min(x, op.x0); op.y = Math.min(y, op.y0); op.w = Math.abs(x - op.x0); op.h = Math.abs(y - op.y0); if (!raf) raf = requestAnimationFrame(() => { raf = 0; const s = $("#sel").style; s.display = "block"; s.left = op.x / k + "px"; s.top = op.y / k + "px"; s.width = op.w / k + "px"; s.height = op.h / k + "px" }) }
+      };
       iov.onpointerup = () => {
-        iov.onpointermove = iov.onpointerup = null; $("#sel").style.display = "none"; const rm = () => { IE.ops.splice(IE.ops.indexOf(op), 1); redraw() };
-        if (op.t == "path") { if (op.pts.length < 2) rm(); else redraw(); return } if (op.w < 4 || op.h < 4) { if (m == "box") { rm(); return } if (m == "edit") { if (hl >= 0) { editLine(hl); return } op.w = Math.round(IE.img.width / 4); op.h = Math.round(IE.img.height / 16) } else return } if (m == "box") return redraw();
-        if (m == "pix") { IE.ops.push(op); return redraw() } const sm = samp(op); op.c = sm.bg; if (m == "cover") { IE.ops.push(op); return redraw() }
-        const sz = +$("#isz").value || Math.round(op.h * .82), f = F(), tc = IE.manual ? col : sm.col;
-        itxt(op.x, op.y, op.w, sz, f, tc, sm.bg, "", (v, g) => { IE.ops.push(op, { g: op.g, t: "text", x: g.x, y: g.y, w: g.w, h: g.h, size: sz, f, c: tc, str: v, ed: 1 }); redraw() }, null, op.h, 1)
+        iov.onpointermove = iov.onpointerup = null; cancelAnimationFrame(raf); $("#sel").style.display = "none";
+        if (op.t == "path") { if (op.pts.length > 1) IE.ops.push(op); return }
+        if (op.w < 4 || op.h < 4) { if (m == "edit") { if (hl >= 0) { editLine(hl); return } op.w = Math.round(IE.img.width / 4); op.h = Math.round(IE.img.height / 16) } else return }
+        if (m == "box" || m == "pix") { IE.ops.push(op); dop(op, c); return }
+        if (m == "cover") { const o = coverOp(bgFill(ic, op.x, op.y, op.w, op.h), op.g); IE.ops.push(o); dop(o, c); return }
+        const cf = coverFor(ic, op.x, op.y, op.w, op.h), sz = op.h * .82, f = F(), tc = IE.manual ? col : cf.col;
+        itxt(op.x, op.y, op.w, sz, f, tc, fillHex(cf.fill), "", (v, gg) => { const id = ++IE.g, co = coverOp(cf.fill, id), tx = { g: id, t: "text", x: gg.x, y: gg.y, w: gg.w, h: gg.h, size: gg.size, f, c: tc, str: v, ed: 1 }; IE.ops.push(co, tx); dop(co, c); dop(tx, c) }, null, op.h, 1)
       }
     }
     function showLines() {
@@ -856,9 +905,9 @@
       for (const fam of fams) for (const b of bolds) { const f = { f: fam, b, i: ai && ai.italic ? 1 : 0 }; c.font = ifc(f, 100); const m = c.measureText(txt), k = w / Math.max(1, m.width), hh = (m.actualBoundingBoxAscent + m.actualBoundingBoxDescent) * k, err = Math.abs(hh - h) / h; if (!best || err < best.err) best = { f, size: 100 * k, err, asc: m.actualBoundingBoxAscent * k } } return best
     }
     function editLine(i) {
-      flushBox(); const L = IE.lines[i], pd = Math.max(2, Math.round(L.h * .12)), cv = { x: Math.max(0, L.x - pd), y: Math.max(0, L.y - pd), w: L.w + 2 * pd, h: L.h + 2 * pd }, sm = samp(cv), txt = L.txt || "", W = IE.img.width;
-      const fit = txt ? fitFont(txt, L.w, L.h, L.ai) : { f: { f: 0, b: 0, i: 0 }, size: L.h / .9, asc: L.h * .78 }, sz = fit.size, top = L.y + fit.asc - sz * .95, col = IE.manual ? $("#icol").value : sm.col;
-      itxt(L.x, top, Math.min(W - L.x, Math.max(L.w * 1.5, 300)), sz, fit.f, col, sm.bg, txt, (v, g) => { const gg = ++IE.g; IE.ops.push({ g: gg, t: "cover", x: cv.x, y: cv.y, w: cv.w, h: cv.h, c: sm.bg }, { g: gg, t: "text", x: L.x, y: top, w: W - L.x - 4, h: sz * 1.2, size: sz, f: fit.f, c: col, str: v, ed: 1 }); IE.done[i] = gg; redraw() }, null, sz * 1.25, 1)
+      flushBox(); const L = IE.lines[i], ic = $("#ic"), c = ic.getContext("2d"), pd = Math.max(2, Math.round(L.h * .1)), cf = coverFor(ic, L.x - pd, L.y - pd, L.w + 2 * pd, L.h + 2 * pd), txt = L.txt || "", W = IE.img.width;
+      const fit = txt ? fitFont(txt, L.w, L.h, L.ai) : { f: { f: 0, b: 0, i: 0 }, size: L.h / .9, asc: L.h * .78 }, sz = fit.size, top = L.y + fit.asc - sz * .95, col = IE.manual ? $("#icol").value : cf.col;
+      itxt(L.x, top, Math.min(W - L.x, Math.max(L.w * 1.5, 300)), sz, fit.f, col, fillHex(cf.fill), txt, (v, g) => { const id = ++IE.g, co = coverOp(cf.fill, id), tx = { g: id, t: "text", x: g.x, y: g.y, w: W - g.x - 4, h: g.size * 1.2, size: g.size, f: fit.f, c: col, str: v, ed: 1 }; IE.ops.push(co, tx); IE.done[i] = id; dop(co, c); dop(tx, c); showLines() }, null, sz * 1.25, 1)
     }
     async function readText() {
       const st = $("#irs"); let sm = null; try { sm = await claude.use("sample") } catch (e) { }
@@ -879,10 +928,7 @@
       flushBox(); const o = $("#out"), t = $("#ifmt").value, c = $("#ic"); let src = c; if (t == "image/jpeg") { src = mk(c.width, c.height); const x = src.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height); x.drawImage(c, 0, 0) }
       const b = await tb(src, t, .95); finish(o, "edited." + ext(t), new Uint8Array(await b.arrayBuffer()))
     }
-    function finish(o, name, data) {
-      o.innerHTML = `<div class="msg ok">✅ Done! ${name} · ${kb(data.length)}<br><br><button class="btn" id="dl">⬇ Download ${name}</button></div>`;
-      $("#dl").onclick = async () => { const d = await claude.use("downloads"); if (!d) { o.insertAdjacentHTML("beforeend", `<div class="msg">Downloads aren't available in this view.</div>`); return } try { await d.save({ filename: name, data }) } catch (e) { if (e.code != "declined") o.insertAdjacentHTML("beforeend", `<div class="msg">Could not save: ${e.message}</div>`) } }
-    }
+    function finish(o, name, data) { showDone(o, name, data) }
     home();
   </script>
 </body>
